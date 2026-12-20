@@ -13,7 +13,10 @@ Two ways to run it:
   **big screen** where the holograms live. You stand back and conduct the display,
   Tony-Stark style.
 
-No special hardware — just a webcam (or phone), and Chrome.
+No special hand-tracking hardware — just a webcam (or phone) and Chrome. Local
+AI performance depends on available memory and the model you choose; use a
+smaller Ollama model if the default is too slow for your machine.
+Use Node.js 22.12 or newer for the server and Electron app.
 
 ## What it does
 
@@ -71,7 +74,7 @@ Built around small, readable engines:
   per-frame `update(hands)` mapping pinches onto grab / move / scale / rotate. The
   two-hand transform (scale from hand distance, rotation from hand angle) is ~30 lines.
 - **`src/voice/jester.js` + `server/jester.js`** — the say-and-act pipeline. One
-  model call returns both a spoken line (streamed to TTS) and a structured scene
+  model call returns both a spoken line (sent to TTS) and a structured scene
   command (function calling), so voice and hands drive the *same* scene API.
 - **`server/jester.js` (WebSocket relay) + `src/net/link.js`** — a pure room-based
   relay that pairs a phone controller with a display.
@@ -83,24 +86,72 @@ over the wire — the input source is abstracted behind one `hands` array.
 
 - **Hand tracking:** MediaPipe Tasks Vision (`HandLandmarker`), 21 landmarks/hand.
 - **Rendering:** three.js + a custom holographic shader + Unreal bloom post-processing.
-- **Voice:** OpenAI end-to-end — `gpt-4o-transcribe` (speech-to-text) and
-  `gpt-4o-mini-tts` (voice "ash"), with barge-in so you can talk over it.
-- **Brain:** OpenAI `gpt-4o-mini` via a tiny Express proxy — one call returns both
-  a spoken line and a structured scene/PC action (function calling).
+- **Voice:** Local Whisper.cpp (speech-to-text) and Piper (speech), with barge-in
+  so you can talk over JESTER.
+- **Brain:** Ollama runs the local LLM (default `qwen3:8b`) behind the Express
+  proxy — one call returns both a spoken line and a structured scene/PC action.
+  OpenAI is available only when explicitly selected in `.env`.
 - **Desktop overlay:** an Electron shell ("mainframe") that floats JESTER over the
   live desktop and routes voice commands to OS control (media keys, app launch, …).
 - **Pairing:** WebSocket relay (phone → display), stable room code.
 
 ## Run it — solo
 
+By default, J.E.S.T.E.R uses local AI services and does not need an API key.
+Install and start these services first:
+
+1. **Ollama:** install it, then download the default model:
+
+   ```bash
+   ollama pull qwen3:8b
+   ```
+
+2. **Whisper.cpp:** with Git, CMake, and the Visual Studio C++ build tools
+   installed, clone the [official repository](https://github.com/ggml-org/whisper.cpp)
+   into a separate folder and build the server:
+
+   ```powershell
+   git clone https://github.com/ggml-org/whisper.cpp.git
+   Set-Location whisper.cpp
+   cmake -B build -DWHISPER_BUILD_SERVER=ON
+   cmake --build build --config Release
+   New-Item -ItemType Directory -Force models
+   Invoke-WebRequest https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin -OutFile models\ggml-base.en.bin
+   .\build\bin\Release\whisper-server.exe -m models\ggml-base.en.bin --convert --host 127.0.0.1 --port 8080
+   ```
+
+   Install `ffmpeg` and add it to `PATH` so Whisper.cpp can convert browser
+   WebM/phone MP4 recordings.
+
+3. **Piper:** install the HTTP extra, download the default English voice, then
+   start Piper's local synthesis server:
+
+   ```bash
+   python -m pip install "piper-tts[http]"
+   python -m piper_tts.download_voices en_US-lessac-medium
+   python -m piper_tts.http_server -m en_US-lessac-medium --host 127.0.0.1 --port 5000
+   ```
+
+Configure J.E.S.T.E.R and install its Node dependencies (PowerShell):
+
+```powershell
+Copy-Item .env.example .env
+npm ci
+```
+
+The defaults in `.env.example` match the commands above. Adjust the model names
+or service URLs there if needed. Then start the web app:
+
 ```bash
-npm install
-cp .env.example .env      # paste your OpenAI key into .env
 npm start
 ```
 
 Open **http://localhost:3000** in Chrome → **Initialize Display** → click
 *"use this device's camera instead"*. Allow camera + mic.
+
+To explicitly use the cloud provider instead, set `AI_PROVIDER=openai` and
+`OPENAI_API_KEY` in `.env`. J.E.S.T.E.R never falls back to OpenAI automatically
+when a local service is unavailable.
 
 ## Run it — phone controller (the cool one)
 
@@ -123,8 +174,9 @@ This prints an `https://…trycloudflare.com` URL. Then:
    Tap the phone's 🎤 to give voice commands.
 
 > **Phone note:** the phone records mic audio and sends it to the server's `/stt`
-> endpoint (OpenAI `gpt-4o-transcribe`), so voice works on any phone — no reliance
-> on the browser's Web Speech. (Tailscale Funnel works as an HTTPS tunnel too:
+> endpoint, which uses the selected local or explicitly enabled cloud provider.
+> This avoids relying on the browser's potentially cloud-backed Web Speech API.
+> (Tailscale Funnel works as an HTTPS tunnel too:
 > `tailscale funnel 3000`.)
 
 ## Desktop overlay — "enter the mainframe"
@@ -143,16 +195,20 @@ volume, fullscreen, web/YouTube search, lock. `Escape` exits the overlay.
 ```
 PHONE                       SERVER                           DISPLAY (big screen)
 camera ▶ MediaPipe ▶ hands ─┐
-mic ▶ record ▶ /stt ────────┤  gpt-4o-transcribe → transcript
+mic ▶ record ▶ /stt ────────┤  Whisper.cpp → transcript
                             ├▶ /ws relay  ▶ hands ▶ controller ▶ holograms
-                            ├▶ /jester    ▶ gpt-4o-mini     ▶ spoken line + action
-                            └▶ /tts       ▶ gpt-4o-mini-tts ▶ voice (played on display)
+                            ├▶ /jester    ▶ Ollama          ▶ spoken line + action
+                            └▶ /tts       ▶ Piper            ▶ voice (played on display)
 ```
+
+The AI services run on the same machine by default. Internet may still be used
+for initial model downloads, CDN assets, YouTube, or a public HTTPS tunnel for
+the phone; these are separate from AI inference.
 
 ## Tuning
 
 - Grabbing feels reversed? Flip `MIRROR` in `src/interaction/space.js`.
 - Pinch too sensitive? Adjust the `0.35` threshold in `src/hands/gestures.js`.
 - Bloom too strong/weak? Tune the `UnrealBloomPass` args in `src/scene/objects.js`.
-- Wittier JESTER? Swap `MODEL` to `gpt-4o` in `server/jester.js`.
+- Try another local model by changing `OLLAMA_MODEL` in `.env`.
 - Real 3D models? Replace the factories in `src/scene/objects.js` with a GLTF loader.

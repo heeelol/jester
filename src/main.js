@@ -60,7 +60,13 @@ async function main() {
   });
   const smoother = createHandSmoother();
   const deck = createDeck(scene.scene, scene.camera, { maxAnisotropy: scene.maxAnisotropy });
-  const voice = createVoice();
+  const voice = createVoice({
+    onError: (error) => {
+      console.error("Voice service error:", error);
+      hud.status("error");
+      hud.subtitle(error.message || "The local voice service is unavailable.");
+    },
+  });
   voice.init(); // create the AudioContext within the Initialize-click gesture
   const speak = (t) => voice.speak(t);
 
@@ -199,7 +205,7 @@ async function main() {
   let techTimer = null;
   function showTechStack() {
     techStack.show();
-    speak("Built with MediaPipe, three-j-s, and OpenAI — all running locally, sir.");
+    speak("My default local stack is Ollama, Whisper, and Piper, sir. Rather handy.");
     clearTimeout(techTimer); techTimer = setTimeout(() => techStack.hide(), 11000);
   }
 
@@ -286,7 +292,7 @@ async function main() {
       });
     } catch (err) {
       if (myTurn !== turn) return;
-      console.error(err); hud.status("error"); speak(pick(QUIPS.fallback));
+      console.error(err); hud.status("error"); hud.subtitle("AI service error: " + (err?.message || err)); speak(pick(QUIPS.fallback));
     }
   }
 

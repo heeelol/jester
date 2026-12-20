@@ -2,30 +2,19 @@
 //
 // One tiny Express server does two things:
 //   1. serves the front-end (so the whole app is one `npm start`)
-//   2. exposes POST /jester — the ONLY place the OpenAI API key is used
+//   2. exposes POST /jester and routes AI requests to local services by default
 //
-// It streams the reply back as newline-delimited JSON: `say` events carry spoken
-// text token-by-token (low latency for TTS), and an `action` event carries a
-// structured scene command when JESTER decides to manipulate the display.
+// Replies use newline-delimited JSON: `say` carries spoken text, `action` carries
+// a structured scene command, and `error` reports an unavailable AI service.
 
 import "dotenv/config";
 import express from "express";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
-
-// We call OpenAI over native fetch, not the SDK: the SDK's undici HTTP layer
-// intermittently drops responses under Node 26 ("Premature close"). Native fetch
-// is reliable here. One tiny helper builds the auth headers.
-const OPENAI = "https://api.openai.com/v1";
-const authJSON = () => ({ Authorization: `Bearer ${process.env.OPENAI_API_KEY}`, "Content-Type": "application/json" });
+import { chatJester, synthesizeSpeech, transcribeAudio } from "./ai.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-
-// Model: gpt-4o-mini is the fast / cheap tier — low time-to-first-token, which
-// is what makes a voice assistant feel instant. JESTER turns are short, so mini
-// is plenty. For more wit, swap to "gpt-4o".
-const MODEL = "gpt-4o-mini";
 
 const SYSTEM = `You are J.E.S.T.E.R. — the court jester of AIs, running a holographic display.
 You are genuinely sharp and helpful, but you cannot resist a quip, a pun, or a bit of gentle
@@ -76,6 +65,7 @@ const ACTION_TOOL = {
     },
   },
 };
+const ACTION_COMMANDS = new Set(ACTION_TOOL.function.parameters.properties.command.enum);
 
 const app = express();
 app.use(express.json());
@@ -96,90 +86,61 @@ app.post("/jester", async (req, res) => {
   const send = (obj) => res.write(JSON.stringify(obj) + "\n");
 
   try {
-    const r = await fetch(`${OPENAI}/chat/completions`, {
-      method: "POST",
-      headers: authJSON(),
-      body: JSON.stringify({
-        model: MODEL,
-        max_tokens: 300,
-        tools: [ACTION_TOOL],
-        messages: [
-          { role: "system", content: SYSTEM },
-          { role: "user", content: transcript },
-        ],
-      }),
-    });
-    if (!r.ok) throw new Error(`chat ${r.status}: ${(await r.text().catch(() => "")).slice(0, 200)}`);
-    const data = await r.json();
-
-    const msg = data.choices?.[0]?.message;
-    if (msg?.content) send({ type: "say", text: msg.content });
-    for (const tc of msg?.tool_calls || []) {
-      try { send({ type: "action", action: JSON.parse(tc.function?.arguments || "{}") }); } catch { /* skip bad args */ }
+    const message = await chatJester({ transcript, system: SYSTEM, tools: [ACTION_TOOL] });
+    if (message.content) send({ type: "say", text: message.content });
+    for (const call of message.toolCalls) {
+      if (call.name !== "perform_action") throw new Error(`Unexpected tool call "${call.name || "unnamed"}".`);
+      const action = typeof call.arguments === "string" ? JSON.parse(call.arguments) : call.arguments;
+      if (!action || typeof action !== "object" || Array.isArray(action) || typeof action.command !== "string") {
+        throw new Error("The AI returned invalid perform_action arguments.");
+      }
+      if (!ACTION_COMMANDS.has(action.command)) {
+        throw new Error(`The AI returned unsupported action "${action.command}".`);
+      }
+      send({ type: "action", action });
     }
     send({ type: "done" });
   } catch (err) {
     console.error("JESTER error:", err.message);
-    send({ type: "say", text: "I'm afraid something went wrong, sir." });
+    res.status(502);
+    send({ type: "error", message: err.message });
     send({ type: "done" });
   }
   res.end();
 });
 
 // ── Text-to-speech ─────────────────────────────────────────────────────────
-// A real JESTER voice (OpenAI TTS) — much better than the browser's robotic
-// default, and it works identically inside the Electron app.
+// The selected provider returns audio for the browser/Electron AudioContext.
 app.post("/tts", async (req, res) => {
   const text = (req.body?.text || "").toString().slice(0, 600);
   if (!text) return res.status(400).end();
   try {
-    const r = await fetch(`${OPENAI}/audio/speech`, {
-      method: "POST",
-      headers: authJSON(),
-      body: JSON.stringify({
-        model: "gpt-4o-mini-tts",
-        voice: "ash",
-        input: text,
-        instructions: "A sleek, confident AI concierge with a dry, playful wit — think a suave secret-agent's assistant. Smooth and cool, measured pace, a subtle smirk in the delivery. Never robotic.",
-      }),
-    });
-    if (!r.ok) throw new Error(`tts ${r.status}`);
-    res.setHeader("Content-Type", "audio/mpeg");
-    res.send(Buffer.from(await r.arrayBuffer()));
+    const result = await synthesizeSpeech(text);
+    res.setHeader("Content-Type", result.contentType);
+    res.send(result.audio);
   } catch (err) {
     console.error("TTS error:", err.message);
-    res.status(500).end();
+    res.status(502).json({ error: err.message });
   }
 });
 
 // ── Speech-to-text ─────────────────────────────────────────────────────────
-// Whisper transcription — works where the browser Web Speech API doesn't (i.e.
-// inside Electron), so you can talk to the PC directly.
+// Both phone and desktop clients upload audio here to the selected provider.
 app.post("/stt", express.raw({ type: ["audio/*", "application/octet-stream"], limit: "25mb" }), async (req, res) => {
   if (!req.body || !req.body.length) return res.json({ text: "" });
   const ct = req.headers["content-type"] || "audio/webm";
   const ext = /mp4|m4a|aac/.test(ct) ? "mp4" : /mp3|mpeg/.test(ct) ? "mp3" : /wav/.test(ct) ? "wav" : "webm";
   try {
-    // A native Blob has a known length, so undici sets Content-Length and avoids
-    // chunked transfer-encoding — which the transcription endpoint drops
-    // ("Premature close"). This is why we bypass the SDK's uploader here.
-    const form = new FormData();
-    form.append("file", new Blob([req.body], { type: ct }), `audio.${ext}`);
-    form.append("model", "gpt-4o-transcribe");  // far more accurate than whisper-1
-    form.append("language", "en");
-    // Bias recognition toward JESTER's actual command vocabulary.
-    form.append("prompt", "Voice commands for the JESTER assistant. Likely phrases: enter the mainframe, exit the mainframe, open Spotify, open Discord, open Chrome, open Notepad, close Discord, close Spotify, play, pause, next track, previous track, turn up the volume, turn down the volume, mute, full screen, fullscreen, minimize, maximize, show my desktop, lock the PC, search YouTube for, search the web for, play number one, play number two, play the first one, move to the top left, top right, bottom left, bottom right, center, pull up the reactor.");
-    const r = await fetch("https://api.openai.com/v1/audio/transcriptions", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
-      body: form,
+    const text = await transcribeAudio({
+      audio: req.body,
+      contentType: ct,
+      filename: `audio.${ext}`,
+      prompt: "Voice commands for the JESTER assistant. Likely phrases: enter the mainframe, exit the mainframe, open Spotify, open Discord, open Chrome, open Notepad, close Discord, close Spotify, play, pause, next track, previous track, turn up the volume, turn down the volume, mute, full screen, fullscreen, minimize, maximize, show my desktop, lock the PC, search YouTube for, search the web for, play number one, play number two, play the first one, move to the top left, top right, bottom left, bottom right, center, pull up the reactor.",
     });
-    if (!r.ok) { console.error("STT http", r.status, (await r.text().catch(() => "")).slice(0, 200)); return res.status(500).json({ text: "" }); }
-    const data = await r.json();
-    res.json({ text: data.text || "" });
+    res.json({ text });
   } catch (err) {
     console.error("STT error:", err.message);
-    res.status(500).json({ text: "" });
+    res.status(502).json({ error: err.message });
   }
 });
 
@@ -233,10 +194,8 @@ app.get("/img", async (req, res) => {
 
 const PORT = process.env.PORT || 3000;
 const server = app.listen(PORT, () => {
-  if (!process.env.OPENAI_API_KEY) {
-    console.warn("\n⚠  OPENAI_API_KEY is not set — voice replies will fail.\n   Put it in a .env file:  OPENAI_API_KEY=sk-...\n");
-  }
-  console.log(`\n🃏 J.E.S.T.E.R online → http://localhost:${PORT}\n`);
+  const provider = process.env.AI_PROVIDER || "local";
+  console.log(`\n🃏 J.E.S.T.E.R online (${provider}) → http://localhost:${PORT}\n`);
 });
 
 // ── WebSocket relay ────────────────────────────────────────────────────────

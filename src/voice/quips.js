@@ -1,5 +1,5 @@
 // quips.js — canned J.E.S.T.E.R. one-liners spoken locally (no API call), so the
-// comedy is instant and works even if the network or OpenAI hiccups mid-demo.
+// comedy is instant and works even if a configured AI service is unavailable.
 // Used for the voice fallback and for event reactions (grab / over-scale / dismiss).
 
 export const QUIPS = {
