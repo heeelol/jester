@@ -1,31 +1,7 @@
 // speech.js — voice in and out.
 //
-// OUT: speak() plays OpenAI TTS from /tts (a real JESTER voice), falling back to
-//      the browser's built-in synth if that fails.
-// IN:  transcribeOnce() records the mic with silence-detection and sends it to
-//      /stt (Whisper). This works inside Electron, where the browser Web Speech
-//      recognition API does not. listenOnce() (Web Speech) is kept for the phone,
-//      where it's fast and reliable.
-
-const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-
-// ── Speech in (phone): Web Speech API ──────────────────────────────────────
-export function listenOnce({ onInterim } = {}) {
-  return new Promise((resolve, reject) => {
-    if (!SpeechRecognition) return reject(new Error("SpeechRecognition unsupported"));
-    const rec = new SpeechRecognition();
-    rec.lang = "en-US"; rec.interimResults = true; rec.maxAlternatives = 1;
-    let final = "";
-    rec.onresult = (e) => {
-      let interim = "";
-      for (const r of e.results) { if (r.isFinal) final += r[0].transcript; else interim += r[0].transcript; }
-      onInterim?.(interim || final);
-    };
-    rec.onerror = (e) => reject(new Error(e.error));
-    rec.onend = () => resolve(final.trim());
-    rec.start();
-  });
-}
+// OUT: speak() plays audio from the selected provider's /tts route.
+// IN: transcribeOnce() records the mic and sends it to the selected /stt provider.
 
 // ── Speech in (desktop): record → Whisper ──────────────────────────────────
 export async function transcribeOnce({ onState } = {}) {
@@ -53,7 +29,8 @@ export async function transcribeOnce({ onState } = {}) {
       try {
         const blob = new Blob(chunks, { type: mime });
         const res = await fetch("/stt", { method: "POST", headers: { "Content-Type": mime }, body: blob });
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `STT request failed (${res.status}).`);
         resolve((data.text || "").trim());
       } catch (err) { reject(err); }
     };
@@ -74,27 +51,24 @@ export async function transcribeOnce({ onState } = {}) {
   });
 }
 
-// ── Speech out: OpenAI TTS with a browser fallback ─────────────────────────
+// ── Speech out: selected server-side TTS provider ──────────────────────────
 let chain = Promise.resolve(); // serialise playback so lines don't overlap
 
 async function playTTS(text) {
   const res = await fetch("/tts", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }) });
-  if (!res.ok) throw new Error("tts " + res.status);
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || `TTS request failed (${res.status}).`);
+  }
   const url = URL.createObjectURL(await res.blob());
   const audio = new Audio(url);
   await new Promise((done) => { audio.onended = done; audio.onerror = done; audio.play().catch(done); });
   URL.revokeObjectURL(url);
 }
 
-function browserSpeak(text) {
-  const u = new SpeechSynthesisUtterance(text);
-  u.rate = 1.05; u.pitch = 0.9;
-  speechSynthesis.speak(u);
-}
-
 export function speak(text) {
   if (!text.trim()) return;
-  chain = chain.then(() => playTTS(text)).catch(() => browserSpeak(text));
+  chain = chain.then(() => playTTS(text)).catch((error) => console.error("TTS error:", error));
 }
 
 // Speaks each complete sentence as it streams in — the first sentence plays

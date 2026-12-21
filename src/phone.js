@@ -24,8 +24,8 @@ async function startRecording() {
         const type = rec.mimeType || "audio/webm";
         try {
           const r = await fetch("/stt", { method: "POST", headers: { "Content-Type": type }, body: new Blob(chunks, { type }) });
-          if (!r.ok) return reject(new Error("stt " + r.status));
-          const d = await r.json();
+          const d = await r.json().catch(() => ({}));
+          if (!r.ok) return reject(new Error(d.error || `Transcription failed (${r.status}).`));
           resolve((d.text || "").trim());
         } catch (e) { reject(e); }
       };

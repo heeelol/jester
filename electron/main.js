@@ -1,5 +1,5 @@
 // electron/main.js — the native shell. It runs the existing web app in a
-// transparent, frameless window, starts the local server (OpenAI proxy + phone
+// transparent, frameless window, starts the local server (AI proxy + phone
 // relay), and exposes OS control over IPC. Saying "enter the mainframe" flips the
 // window to a click-through, always-on-top overlay floating over the live desktop.
 //

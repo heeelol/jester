@@ -1,5 +1,9 @@
 # J.E.S.T.E.R — build status & resume notes
 
+> Historical snapshot: AI providers are now configurable. Local mode uses Ollama,
+> Whisper.cpp, and Piper by default; see `README.md` for current setup and run
+> instructions. OpenAI is used only when `AI_PROVIDER=openai` is explicitly set.
+
 _Last updated: 2026-07-15. Recording: Friday 2026-07-17 evening._
 
 ## TL;DR of where we are

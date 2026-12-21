@@ -3,24 +3,25 @@
 //   • TTS OUT: /tts audio is decoded and played through a gain→analyser graph, so
 //     we can (a) measure its live amplitude to PULSE the JESTER model and
 //     (b) hard-stop it instantly when the user interrupts.
-//   • MIC IN: getUserMedia with echo-cancellation, recorded to /stt (Whisper).
+//   • MIC IN: getUserMedia with echo-cancellation, recorded to /stt.
 //   • CONVERSATION: continuous voice-activity detection. When you start talking
 //     while JESTER is speaking, it BARGES IN — cuts JESTER off, records your
 //     utterance, and hands back the transcript. This is the interrupt behaviour.
 //
-// listenOnce (phone Web Speech) stays in speech.js; this module is for the PC.
+// The phone uploads its recording to the same /stt route.
 
 const MIC = { audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } };
 const pickMime = () => (MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "audio/webm");
 
 async function sttBlob(blob, mime) {
   const r = await fetch("/stt", { method: "POST", headers: { "Content-Type": mime }, body: blob });
-  const d = await r.json();
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.error || `STT request failed (${r.status}).`);
   return (d.text || "").trim();
 }
 const rms = (buf) => { let s = 0; for (let i = 0; i < buf.length; i++) { const v = (buf[i] - 128) / 128; s += v * v; } return Math.sqrt(s / buf.length); };
 
-export function createVoice() {
+export function createVoice({ onError } = {}) {
   let ctx, ttsGain, ttsAnalyser;
   const ensure = () => {
     if (ctx) return ctx;
@@ -38,7 +39,10 @@ export function createVoice() {
 
   async function fetchTTS(text) {
     const r = await fetch("/tts", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }) });
-    if (!r.ok) throw new Error("tts " + r.status);
+    if (!r.ok) {
+      const d = await r.json().catch(() => ({}));
+      throw new Error(d.error || `TTS request failed (${r.status}).`);
+    }
     return r.arrayBuffer();
   }
   const playBuffer = (audioBuf, gen) => new Promise((resolve) => {
@@ -60,8 +64,8 @@ export function createVoice() {
         const ab = await fetchTTS(text);
         if (gen !== generation) return;
         await playBuffer(await ctx.decodeAudioData(ab), gen);
-      } catch {
-        try { speechSynthesis.speak(new SpeechSynthesisUtterance(text)); } catch { /* no audio */ }
+      } catch (error) {
+        onError?.(error);
       }
     });
   }
@@ -70,7 +74,6 @@ export function createVoice() {
     generation++;
     try { currentSource?.stop(); } catch { /* already stopped */ }
     currentSource = null;
-    try { speechSynthesis.cancel(); } catch { /* n/a */ }
     queue = Promise.resolve();
   }
 
@@ -145,8 +148,9 @@ export function createVoice() {
           const type = rec.mimeType || "audio/webm";
           try {
             const r = await fetch("/stt", { method: "POST", headers: { "Content-Type": type }, body: new Blob(chunks, { type }) });
-            if (!r.ok) return reject(new Error("stt " + r.status));
-            resolve(((await r.json()).text || "").trim());
+            const data = await r.json().catch(() => ({}));
+            if (!r.ok) return reject(new Error(data.error || `STT request failed (${r.status}).`));
+            resolve((data.text || "").trim());
           } catch (e) { reject(e); }
         };
         rec.stop();
@@ -183,7 +187,8 @@ export function createVoice() {
           rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
           rec.onstop = async () => {
             recording = false; onState?.("idle");
-            try { const text = await sttBlob(new Blob(chunks, { type: mime }), mime); if (text) onTranscript?.(text); } catch { /* drop */ }
+            try { const text = await sttBlob(new Blob(chunks, { type: mime }), mime); if (text) onTranscript?.(text); }
+            catch (error) { onError?.(error); }
           };
           rec.start();
         }

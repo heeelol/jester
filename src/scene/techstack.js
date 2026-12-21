@@ -1,7 +1,7 @@
 // techstack.js — the "BUILT WITH" reveal, in 3D. Instead of flat logos, each
 // technology is a holographic emblem that IS the thing: MediaPipe's hand
-// skeleton, three.js's wireframe polyhedron, OpenAI's swirl (a torus knot), a
-// Web-Audio equalizer, a WebSocket packet-link, and Electron's atom. They float
+// skeleton, three.js's wireframe polyhedron, a local-model knot, voice waveforms,
+// a Web-Audio equalizer, a WebSocket packet-link, and Electron's atom. They float
 // in a shallow arc, stagger in on show(), gently animate, and fade out on hide().
 
 import * as THREE from "three";
@@ -72,11 +72,22 @@ function threejsEmblem() {
   return { object: g, mat, anim: (t) => { g.rotation.y = t * 0.7; g.rotation.x = t * 0.35; } };
 }
 
-function openaiEmblem() {
-  const mat = makeHoloMaterial(0x2fe0b0); // OpenAI green
+function ollamaEmblem() {
+  const mat = makeHoloMaterial(0x2fe0b0);
   const knot = new THREE.Mesh(new THREE.TorusKnotGeometry(0.30, 0.085, 140, 18, 2, 3), mat);
   const g = new THREE.Group(); g.add(knot);
   return { object: g, mat, anim: (t) => { g.rotation.y = t * 0.9; g.rotation.z = t * 0.4; } };
+}
+
+function voiceEmblem() {
+  const g = new THREE.Group();
+  const heights = [0.28, 0.58, 0.4, 0.72, 0.34];
+  heights.forEach((height, i) => {
+    const bar = new THREE.Mesh(new THREE.BoxGeometry(0.09, height, 0.09), makeHoloMaterial(0x59d8ff));
+    bar.position.set((i - 2) * 0.16, 0, 0);
+    g.add(bar);
+  });
+  return { object: g, anim: (t) => { g.rotation.y = Math.sin(t * 0.8) * 0.12; } };
 }
 
 function webaudioEmblem() {
@@ -148,7 +159,9 @@ function electronEmblem() {
 const TECHS = [
   { build: mediapipeEmblem, label: "MediaPipe",      hex: "#6fd6ff" },
   { build: threejsEmblem,   label: "three.js",       hex: "#aef2ff" },
-  { build: openaiEmblem,    label: "OpenAI · GPT-4o", hex: "#2fe0b0" },
+  { build: ollamaEmblem,    label: "Ollama · Qwen",   hex: "#2fe0b0" },
+  { build: voiceEmblem,     label: "Whisper.cpp",    hex: "#59d8ff" },
+  { build: voiceEmblem,     label: "Piper",          hex: "#59d8ff" },
   { build: webaudioEmblem,  label: "Web Audio",      hex: "#59d8ff" },
   { build: websocketEmblem, label: "WebSocket",      hex: "#ffb347" },
   { build: electronEmblem,  label: "Electron",       hex: "#7fe9ff" },
